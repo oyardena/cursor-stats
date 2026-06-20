@@ -375,6 +375,63 @@ export async function fetchCursorStats(token: string): Promise<CursorStats> {
             }
         }
         
+        // For non-team members, try GetCurrentPeriodUsage (canonical endpoint for Ultra/credit-based plans).
+        // Values are in cents; isCreditBased signals downstream to render as dollars.
+        if (!premiumRequests) {
+            const rawToken = token.split('%3A%3A')[1] || token;
+            try {
+                const cpResponse = await axios.post(
+                    'https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage',
+                    {},
+                    {
+                        headers: {
+                            Authorization: `Bearer ${rawToken}`,
+                            'Connect-Protocol-Version': '1',
+                            'Content-Type': 'application/json',
+                        },
+                        timeout: 10000,
+                    },
+                );
+                const pu = cpResponse.data?.planUsage;
+                // Guard: require a valid limit AND at least one spend field so we never
+                // silently display $0.00/$400 when the response schema changes.
+                if (
+                    pu &&
+                    typeof pu.limit === 'number' &&
+                    pu.limit > 0 &&
+                    (typeof pu.totalSpend === 'number' || typeof pu.remaining === 'number')
+                ) {
+                    const spent =
+                        typeof pu.totalSpend === 'number'
+                            ? pu.totalSpend
+                            : pu.limit - (pu.remaining as number);
+                    // gRPC-JSON may serialise timestamps as seconds; detect by magnitude.
+                    const rawStart = cpResponse.data.billingCycleStart;
+                    let epochMs = rawStart ? parseInt(rawStart, 10) : NaN;
+                    if (!isNaN(epochMs) && epochMs < 1e12) epochMs *= 1000;
+                    const startOfMonth = !isNaN(epochMs)
+                        ? new Date(epochMs).toISOString()
+                        : new Date().toISOString();
+                    premiumRequests = {
+                        current: spent,
+                        limit: pu.limit,
+                        startOfMonth,
+                        isCreditBased: true,
+                    };
+                    log(
+                        '[API] GetCurrentPeriodUsage: spent=' +
+                            spent +
+                            ' limit=' +
+                            pu.limit +
+                            ' pct=' +
+                            pu.totalPercentUsed,
+                    );
+                }
+            } catch (e: any) {
+                log('[API] GetCurrentPeriodUsage failed, falling back to /api/usage: ' + (e.message || e));
+            }
+        }
+
         // Fallback to individual usage API if team methods failed or user is not a team member
         if (!premiumRequests) {
             log('[API] Using individual usage API...');
