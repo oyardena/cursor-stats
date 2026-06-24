@@ -71,7 +71,7 @@ export function formatRelativeTime(dateString: string): string {
     return `${hours}:${minutes}:${seconds}`;
 }
 
-export async function createMarkdownTooltip(lines: string[], isError: boolean = false, allLines: string[] = []): Promise<vscode.MarkdownString> {
+export async function createMarkdownTooltip(lines: string[], isError: boolean = false, allLines: string[] = [], isCreditBased: boolean = false): Promise<vscode.MarkdownString> {
     const tooltip = new vscode.MarkdownString();
     tooltip.isTrusted = true;
     tooltip.supportHtml = true;
@@ -95,99 +95,126 @@ export async function createMarkdownTooltip(lines: string[], isError: boolean = 
             tooltip.appendMarkdown('</div>\n\n');
             
             // Extract and format premium request info
-            const requestLine = lines.find(line => line.includes(t('statusBar.requestsUsed')));
             const percentLine = lines.find(line => line.includes(t('statusBar.utilized')));
             const startOfMonthLine = lines.find(line => line.includes(t('statusBar.fastRequestsPeriod')));
-            
-            if (requestLine) {
-                // Extract usage information from request line and percentage line
-                const usageMatch = requestLine.match(/(\d+)\/(\d+)/);
+
+            if (isCreditBased) {
+                // Ultra plan: render compute budget details instead of request counts
+                const computeLine = lines.find(line => line.includes('(Ultra plan)'));
+                const remainingLine = lines.find(
+                    line => line.includes('remaining of') && line.includes('monthly budget'),
+                );
                 const percentMatch = percentLine ? percentLine.match(/(\d+)%/) : null;
-                
-                if (usageMatch && usageMatch.length >= 3 && percentMatch && percentMatch.length >= 2) {
-                    const used = parseInt(usageMatch[1]);
-                    const total = parseInt(usageMatch[2]);
-                    const percent = parseInt(percentMatch[1]);
-                    
-                    let displayText = `${used}/${total} (${percent}%) ${t('statusBar.used')}`;
-                    
+
+                if (computeLine) {
+                    let displayText = computeLine.replace(/^\s*•\s*/, '').trim();
                     if (startOfMonthLine) {
-                        const periodInfo = startOfMonthLine.split(':')[1].trim();
-                        displayText = `${periodInfo} ● ${displayText}`;
+                        const periodInfo = startOfMonthLine.split(':').slice(1).join(':').trim();
+                        const [pStart, pEnd] = periodInfo.split('-').map((s) => s.trim());
+                        const elapsedPct = Math.round(calculateDateElapsedPercentage(pStart, pEnd));
+                        const usedPct = percentMatch ? ` (${percentMatch[1]}% used)` : '';
+                        displayText = `${periodInfo} (${elapsedPct}%) ● ${displayText}${usedPct}`;
+                    }
+                    tooltip.appendMarkdown(`<div align="center">${displayText}</div>\n\n`);
+                }
+                if (remainingLine) {
+                    tooltip.appendMarkdown(
+                        `<div align="center"><strong>${remainingLine.trim()}</strong></div>\n\n`,
+                    );
+                }
+            } else {
+                const requestLine = lines.find(line => line.includes(t('statusBar.requestsUsed')));
+                if (requestLine) {
+                    // Extract usage information from request line and percentage line
+                    const usageMatch = requestLine.match(/(\d+)\/(\d+)/);
+                    const percentMatch = percentLine ? percentLine.match(/(\d+)%/) : null;
 
-                        // Calculate date elapsed percentage
-                        const [startDate, endDate] = periodInfo.split('-').map(d => d.trim());
-                        const elapsedPercent = Math.round(calculateDateElapsedPercentage(startDate, endDate));
-                        displayText = `${periodInfo} (${elapsedPercent}%) ● ${used}/${total} (${percent}%) ${t('statusBar.used')}`;
+                    if (usageMatch && usageMatch.length >= 3 && percentMatch && percentMatch.length >= 2) {
+                        const used = parseInt(usageMatch[1]);
+                        const total = parseInt(usageMatch[2]);
+                        const percent = parseInt(percentMatch[1]);
 
-                        // Display the text
-                        tooltip.appendMarkdown(`<div align="center">${displayText}</div>\n\n`);
-                        
-                        // Add progress bar for premium requests
-                        if (shouldShowProgressBars() && periodInfo) {
-                            // First add usage progress bar
-                            const usageProgressBar = createUsageProgressBar(used, total, t('statusBar.usage'));
-                            if (usageProgressBar) {
-                                tooltip.appendMarkdown(`<div align="center">${usageProgressBar}</div>\n\n`);
+                        let displayText = `${used}/${total} (${percent}%) ${t('statusBar.used')}`;
+
+                        if (startOfMonthLine) {
+                            const periodInfo = startOfMonthLine.split(':')[1].trim();
+                            displayText = `${periodInfo} ● ${displayText}`;
+
+                            // Calculate date elapsed percentage
+                            const [startDate, endDate] = periodInfo.split('-').map(d => d.trim());
+                            const elapsedPercent = Math.round(calculateDateElapsedPercentage(startDate, endDate));
+                            displayText = `${periodInfo} (${elapsedPercent}%) ● ${used}/${total} (${percent}%) ${t('statusBar.used')}`;
+
+                            // Display the text
+                            tooltip.appendMarkdown(`<div align="center">${displayText}</div>\n\n`);
+
+                            // Add progress bar for premium requests
+                            if (shouldShowProgressBars() && periodInfo) {
+                                // First add usage progress bar
+                                const usageProgressBar = createUsageProgressBar(used, total, t('statusBar.usage'));
+                                if (usageProgressBar) {
+                                    tooltip.appendMarkdown(`<div align="center">${usageProgressBar}</div>\n\n`);
+                                }
+
+                                // Then add period progress bar
+                                const periodProgressBar = createPeriodProgressBar(periodInfo, undefined, t('statusBar.period'));
+                                if (periodProgressBar) {
+                                    tooltip.appendMarkdown(`<div align="center">${periodProgressBar}</div>\n\n`);
+                                }
                             }
-                            
-                            // Then add period progress bar
-                            const periodProgressBar = createPeriodProgressBar(periodInfo, undefined, t('statusBar.period'));
-                            if (periodProgressBar) {
-                                tooltip.appendMarkdown(`<div align="center">${periodProgressBar}</div>\n\n`);
+
+                            // Add weekday indication and daily remaining calculation (independent of progress bars)
+                            if (periodInfo) {
+                                const config = vscode.workspace.getConfiguration('cursorStats');
+                                // Parse the end date from the period info
+                                const [startDateStr, endDateStr] = periodInfo.split('-').map(d => d.trim());
+                                const currentYear = new Date().getFullYear();
+                                const endParts = endDateStr.split(' ');
+                                const endDay = parseInt(endParts[0]);
+                                const endMonth = getMonthNumber(endParts[1]);
+                                let periodEndDate = new Date(currentYear, endMonth, endDay);
+
+                                // If end date is before start date, it means the period crosses into next year
+                                const startParts = startDateStr.split(' ');
+                                const startDay = parseInt(startParts[0]);
+                                const startMonth = getMonthNumber(startParts[1]);
+                                const periodStartDate = new Date(currentYear, startMonth, startDay);
+
+                                if (periodEndDate < periodStartDate) {
+                                    periodEndDate.setFullYear(currentYear + 1);
+                                }
+
+                                const dailyRemainingText = calculateDailyRemaining(used, total, periodEndDate);
+                                if (dailyRemainingText) {
+                                    // Handle multi-line daily remaining text
+                                    const lines = dailyRemainingText.split('\n');
+                                    lines.forEach(line => {
+                                        if (line.trim()) {
+                                            tooltip.appendMarkdown(`<div align="center">${line.trim()}</div>\n\n`);
+                                        }
+                                    });
+                                }
                             }
-                        }
-
-                        // Add weekday indication and daily remaining calculation (independent of progress bars)
-                        if (periodInfo) {
-                            const config = vscode.workspace.getConfiguration('cursorStats');
-                            // Parse the end date from the period info
-                            const [startDateStr, endDateStr] = periodInfo.split('-').map(d => d.trim());
-                            const currentYear = new Date().getFullYear();
-                            const endParts = endDateStr.split(' ');
-                            const endDay = parseInt(endParts[0]);
-                            const endMonth = getMonthNumber(endParts[1]);
-                            let periodEndDate = new Date(currentYear, endMonth, endDay);
-
-                            // If end date is before start date, it means the period crosses into next year
-                            const startParts = startDateStr.split(' ');
-                            const startDay = parseInt(startParts[0]);
-                            const startMonth = getMonthNumber(startParts[1]);
-                            const periodStartDate = new Date(currentYear, startMonth, startDay);
-
-                            if (periodEndDate < periodStartDate) {
-                                periodEndDate.setFullYear(currentYear + 1);
-                            }
-
-                            const dailyRemainingText = calculateDailyRemaining(used, total, periodEndDate);
-                            if (dailyRemainingText) {
-                                // Handle multi-line daily remaining text
-                                const lines = dailyRemainingText.split('\n');
-                                lines.forEach(line => {
-                                    if (line.trim()) {
-                                        tooltip.appendMarkdown(`<div align="center">${line.trim()}</div>\n\n`);
-                                    }
-                                });
-                            }
+                        } else {
+                            tooltip.appendMarkdown(`<div align="center">${displayText}</div>\n\n`);
                         }
                     } else {
+                        // Fallback to original format if parsing fails
+                        let displayText = `${requestLine.split('•')[1].trim()}`;
+
+                        if (startOfMonthLine) {
+                            const periodInfo = startOfMonthLine.split(':')[1].trim();
+                            displayText = `${periodInfo} ● ${displayText}`;
+                        }
+
                         tooltip.appendMarkdown(`<div align="center">${displayText}</div>\n\n`);
                     }
-                } else {
-                    // Fallback to original format if parsing fails
-                    let displayText = `${requestLine.split('•')[1].trim()}`;
-                    
-                    if (startOfMonthLine) {
-                        const periodInfo = startOfMonthLine.split(':')[1].trim();
-                        displayText = `${periodInfo} ● ${displayText}`;
-                    }
-                    
-                    tooltip.appendMarkdown(`<div align="center">${displayText}</div>\n\n`);
                 }
             }
         }
 
-        // Usage Based Pricing Section
+        // Usage Based Pricing Section (skipped for Ultra/credit-based plans)
+        if (!isCreditBased) {
         const token = await getCursorTokenFromDB();
         let isEnabled = false;
 
@@ -385,6 +412,7 @@ export async function createMarkdownTooltip(lines: string[], isError: boolean = 
         } else {
             tooltip.appendMarkdown(`> ⚠️ ${t('statusBar.unableToCheckStatus')}\n\n`);
         }
+        } // end !isCreditBased usage-based section
     }
 
     // Action Buttons Section with new compact design

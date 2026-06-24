@@ -83,7 +83,8 @@ export async function updateStats(statusBarItem: vscode.StatusBarItem) {
         }
         
         let costText = '';
-        
+        const isCreditBased = !!stats.premiumRequests.isCreditBased;
+
         // Calculate usage percentages
         const premiumPercent = Math.round((stats.premiumRequests.current / stats.premiumRequests.limit) * 100);
         let usageBasedPercent = 0;
@@ -118,14 +119,19 @@ export async function updateStats(statusBarItem: vscode.StatusBarItem) {
             log(`[Stats] Using monthly invoice data: $${actualTotalCost.toFixed(2)}`);
         }
         
-        if (actualTotalCost > 0 || useTeamSpendData) {
+        if (isCreditBased) {
+            // Ultra plan: render as dollars, suppress usage-based tracking
+            const spentDollars = (stats.premiumRequests.current / 100).toFixed(2);
+            const limitDollars = (stats.premiumRequests.limit / 100).toFixed(0);
+            totalUsageText = ` $(credit-card) $${spentDollars}/$${limitDollars}`;
+        } else if (actualTotalCost > 0 || useTeamSpendData) {
             // Usage-based requests are tracked separately and not added to the premium count
-            
+
             // Calculate usage percentage based on actual total cost (always in USD)
             if (usageStatus.isEnabled && usageStatus.limit) {
                 usageBasedPercent = (actualTotalCost / usageStatus.limit) * 100;
             }
-            
+
             // Convert actual cost currency for status bar display
             const formattedActualCost = await convertAndFormatCurrency(actualTotalCost);
             costText = ` $(credit-card) ${formattedActualCost}`;
@@ -190,14 +196,36 @@ export async function updateStats(statusBarItem: vscode.StatusBarItem) {
             return `${day} ${monthName}`;
         };
 
-        contentLines.push(
-            formatTooltipLine(`   • ${stats.premiumRequests.current}/${stats.premiumRequests.limit} ${t('statusBar.requestsUsed')}`),
-            formatTooltipLine(`   📊 ${premiumPercentFormatted}% ${t('statusBar.utilized')}`),
-            formatTooltipLine(`   ${t('statusBar.fastRequestsPeriod')}: ${formatDateWithMonthName(startDate)} - ${formatDateWithMonthName(endDate)}`),
-            ''
-        );
+        if (isCreditBased) {
+            const spentDollars = (stats.premiumRequests.current / 100).toFixed(2);
+            const limitDollars = (stats.premiumRequests.limit / 100).toFixed(0);
+            const remainingDollars = ((stats.premiumRequests.limit - stats.premiumRequests.current) / 100).toFixed(
+                2,
+            );
+            contentLines.push(
+                formatTooltipLine(`   • $${spentDollars}/$${limitDollars} compute used (Ultra plan)`),
+                formatTooltipLine(`   📊 ${premiumPercentFormatted}% ${t('statusBar.utilized')}`),
+                formatTooltipLine(
+                    `   ${t('statusBar.fastRequestsPeriod')}: ${formatDateWithMonthName(startDate)} - ${formatDateWithMonthName(endDate)}`,
+                ),
+                formatTooltipLine(`   💰 $${remainingDollars} remaining of $${limitDollars} monthly budget`),
+                '',
+            );
+        } else {
+            contentLines.push(
+                formatTooltipLine(
+                    `   • ${stats.premiumRequests.current}/${stats.premiumRequests.limit} ${t('statusBar.requestsUsed')}`,
+                ),
+                formatTooltipLine(`   📊 ${premiumPercentFormatted}% ${t('statusBar.utilized')}`),
+                formatTooltipLine(
+                    `   ${t('statusBar.fastRequestsPeriod')}: ${formatDateWithMonthName(startDate)} - ${formatDateWithMonthName(endDate)}`,
+                ),
+                '',
+            );
+        }
 
-        // Add detailed model usage breakdown if available
+        // Add detailed model usage breakdown if available (skip for Ultra/credit-based — /api/usage returns zeros)
+        if (!isCreditBased) {
         try {
             const userId = token.split('%3A%3A')[0];
             const usageResponse = await axios.get<CursorUsageResponse>('https://cursor.com/api/usage', {
@@ -285,8 +313,9 @@ export async function updateStats(statusBarItem: vscode.StatusBarItem) {
             // If we can't get detailed usage data, just continue with the regular flow
             contentLines.push(t('statusBar.usageBasedPricing'));
         }
-        
-        if (actualTotalCost > 0 || useTeamSpendData || activeMonthData.usageBasedPricing.items.length > 0) {
+        } // end !isCreditBased model breakdown
+
+        if (!isCreditBased && (actualTotalCost > 0 || useTeamSpendData || activeMonthData.usageBasedPricing.items.length > 0)) {
             // Use the same billing cycle as premium requests since they share the same subscription start
             const subscriptionStart = new Date(stats.premiumRequests.startOfMonth);
             
@@ -515,7 +544,7 @@ export async function updateStats(statusBarItem: vscode.StatusBarItem) {
                     checkAndNotifySpending(actualTotalCost); // Check spending based on actual total cost
                 }, 1000);
             }
-        } else {
+        } else if (!isCreditBased) {
             contentLines.push(`   ℹ️ ${t('statusBar.noUsageDataAvailable')}`);
         }
 
@@ -540,41 +569,44 @@ export async function updateStats(statusBarItem: vscode.StatusBarItem) {
         
         log('[Status Bar] Updating status bar with new stats...');
         statusBarItem.text = `$(graph)${totalUsageText}`;
-        statusBarItem.tooltip = await createMarkdownTooltip(tooltipLines, false, contentLines);
+        statusBarItem.tooltip = await createMarkdownTooltip(tooltipLines, false, contentLines, isCreditBased);
         statusBarItem.show();
         log('[Stats] Stats update completed successfully');
 
-        // Show notifications after ensuring status bar is visible
-        if (usageStatus.isEnabled) {
-            setTimeout(() => {
-                // First check premium usage
-                const premiumPercent = Math.round((stats.premiumRequests.current / stats.premiumRequests.limit) * 100);
-                checkAndNotifyUsage({
-                    percentage: premiumPercent,
-                    type: 'premium'
-                });
-
-                // Only check usage-based if premium is over limit
-                if (premiumPercent >= 100) {
+        // Show notifications after ensuring status bar is visible.
+        // Ultra/credit-based plans track spend budget, not request counts — skip request-count alerts.
+        if (!isCreditBased) {
+            if (usageStatus.isEnabled) {
+                setTimeout(() => {
+                    // First check premium usage
+                    const premiumPct = Math.round((stats.premiumRequests.current / stats.premiumRequests.limit) * 100);
                     checkAndNotifyUsage({
-                        percentage: usageBasedPercent,
-                        type: 'usage-based',
-                        limit: usageStatus.limit,
-                        premiumPercentage: premiumPercent
+                        percentage: premiumPct,
+                        type: 'premium'
                     });
-                }
 
-                if (activeMonthData.usageBasedPricing.hasUnpaidMidMonthInvoice) {
-                    checkAndNotifyUnpaidInvoice(token);
-                }
-            }, 1000);
-        } else {
-            setTimeout(() => {
-                checkAndNotifyUsage({
-                    percentage: premiumPercent,
-                    type: 'premium'
-                });
-            }, 1000);
+                    // Only check usage-based if premium is over limit
+                    if (premiumPct >= 100) {
+                        checkAndNotifyUsage({
+                            percentage: usageBasedPercent,
+                            type: 'usage-based',
+                            limit: usageStatus.limit,
+                            premiumPercentage: premiumPct
+                        });
+                    }
+
+                    if (activeMonthData.usageBasedPricing.hasUnpaidMidMonthInvoice) {
+                        checkAndNotifyUnpaidInvoice(token);
+                    }
+                }, 1000);
+            } else {
+                setTimeout(() => {
+                    checkAndNotifyUsage({
+                        percentage: premiumPercent,
+                        type: 'premium'
+                    });
+                }, 1000);
+            }
         }
 
         // The main notification for unknown models is now based on the populated detectedUnknownModels set

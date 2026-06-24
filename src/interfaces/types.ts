@@ -35,6 +35,7 @@ export interface CursorStats {
         current: number;
         limit: number;
         startOfMonth: string;
+        isCreditBased?: boolean;
     };
     isTeamSpendData?: boolean;
     teamId?: number;
